@@ -11,6 +11,7 @@ import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.parsers.ParserConfigurationException
 import org.gradle.api.Task
 import org.gradle.api.GradleException
+import org.gradle.api.Named
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
@@ -41,6 +42,7 @@ import org.gradle.api.initialization.resolve.RepositoriesMode
 import org.gradle.api.invocation.Gradle
 import org.gradle.api.logging.Logging
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.TaskProvider
@@ -61,6 +63,9 @@ private object ScriptConfig {
     const val DEPENDENCY_VERIFICATION_NAMESPACE =
         "https://schema.gradle.org/dependency-verification"
     const val KOTLIN_PLATFORM_TYPE_ATTRIBUTE_NAME = "org.jetbrains.kotlin.platform.type"
+    const val KOTLIN_RUNTIME_USAGE = "kotlin-runtime"
+    const val KOTLIN_SETUP_TASK_CLASS_NAME =
+        "org.jetbrains.kotlin.gradle.targets.js.AbstractSetupTask"
     const val GRADLE_METADATA_INDENT = "   "
 }
 
@@ -925,6 +930,117 @@ private val hostToolRules = listOf(
         classifiers = listOf(null),
         extension = "jar",
         transitive = true,
+    ),
+)
+
+private data class KotlinSetupToolArtifact(
+    val classifier: String?,
+    val extension: String,
+)
+
+/**
+ * Kotlin/JS and Kotlin/Wasm setup tasks download one distribution for the current host
+ * through an Ivy repository of their own. [artifacts] lists the distributions for every
+ * supported developer host, named as the Kotlin Gradle plugin's platform detection names
+ * them, so the metadata written on one host also verifies builds on the others.
+ */
+private data class KotlinSetupToolRule(
+    val module: ModuleId,
+    val artifacts: List<KotlinSetupToolArtifact>,
+)
+
+private val kotlinSetupToolRules = listOf(
+    KotlinSetupToolRule(
+        module = ModuleId("org.nodejs", "node"),
+        artifacts = listOf(
+            KotlinSetupToolArtifact("darwin-arm64", "tar.gz"),
+            KotlinSetupToolArtifact("darwin-x64", "tar.gz"),
+            KotlinSetupToolArtifact("linux-arm64", "tar.gz"),
+            KotlinSetupToolArtifact("linux-x64", "tar.gz"),
+            KotlinSetupToolArtifact("win-arm64", "zip"),
+            KotlinSetupToolArtifact("win-x64", "zip"),
+        ),
+    ),
+    KotlinSetupToolRule(
+        module = ModuleId("com.yarnpkg", "yarn"),
+        artifacts = listOf(
+            KotlinSetupToolArtifact(null, "tar.gz"),
+        ),
+    ),
+    /*
+     * The Kotlin Gradle plugin requests aarch64-windows on Windows on Arm, which Binaryen
+     * does not publish, so that host has no entry here.
+     */
+    KotlinSetupToolRule(
+        module = ModuleId("com.github.webassembly", "binaryen"),
+        artifacts = listOf(
+            KotlinSetupToolArtifact("aarch64-linux", "tar.gz"),
+            KotlinSetupToolArtifact("arm64-macos", "tar.gz"),
+            KotlinSetupToolArtifact("x86_64-linux", "tar.gz"),
+            KotlinSetupToolArtifact("x86_64-macos", "tar.gz"),
+            KotlinSetupToolArtifact("x86_64-windows", "tar.gz"),
+        ),
+    ),
+)
+
+private data class KotlinSetupToolRepository(
+    val url: String,
+    val allowInsecureProtocol: Boolean,
+    val artifactPattern: String,
+    val module: ModuleId,
+)
+
+private data class KotlinSetupToolDistribution(
+    val taskPath: String,
+    val ivyDependency: String,
+    val repository: KotlinSetupToolRepository?,
+)
+
+private data class KotlinSetupToolRequest(
+    val notation: String,
+    val repository: KotlinSetupToolRepository?,
+    val optional: Boolean,
+)
+
+/**
+ * A variant that a Kotlin/JS or Kotlin/Wasm build selects from a runtime classpath through
+ * an artifact view with variant reselection. Resolving the classpath itself never downloads
+ * it, so it is requested here the same way.
+ */
+private data class KotlinWebRuntimeVariantRule(
+    val description: String,
+    val usage: String,
+    val libraryElements: String? = null,
+    val category: String? = null,
+    val bundling: String? = null,
+    val group: String? = null,
+)
+
+private val kotlinWebPlatformTypes = setOf("js", "wasm")
+
+private val kotlinWebRuntimeVariantRules = listOf(
+    /*
+     * Compose Multiplatform's web application support unpacks the Skiko runtime from the
+     * skiko-runtime variant of org.jetbrains.skiko components on each JS and Wasm runtime
+     * classpath.
+     */
+    KotlinWebRuntimeVariantRule(
+        description = "Skiko runtime",
+        usage = "skiko-runtime",
+        group = "org.jetbrains.skiko",
+    ),
+    /*
+     * The Kotlin Gradle plugin collects multiplatform resources for JS and Wasm targets from
+     * the kotlin_resources.zip variant of each dependency on the runtime classpath. It asks
+     * for the extracted form, which a transform makes from the published archive; leaving the
+     * Kotlin archive state attribute unset selects the published archive itself.
+     */
+    KotlinWebRuntimeVariantRule(
+        description = "Kotlin multiplatform resources",
+        usage = "kotlin-multiplatformresourcesjs",
+        libraryElements = "kotlin-multiplatformresourcesjs",
+        category = Category.LIBRARY,
+        bundling = Bundling.EXTERNAL,
     ),
 )
 
@@ -2341,6 +2457,193 @@ private fun resolveHostToolArtifacts(
     }
 }
 
+private fun Class<*>.isKotlinSetupTaskClass(): Boolean {
+    return generateSequence(this) { type -> type.superclass }
+        .any { type -> type.name == ScriptConfig.KOTLIN_SETUP_TASK_CLASS_NAME }
+}
+
+/**
+ * Finds the Kotlin/JS and Kotlin/Wasm setup tasks by their registered type, so other tasks
+ * stay unrealized and projects without the Kotlin Gradle plugin's web targets are unaffected.
+ */
+private fun Project.kotlinSetupTasks(): List<Task> {
+    return tasks.collectionSchema.elements
+        .filter { element -> element.publicType.concreteClass.isKotlinSetupTaskClass() }
+        .map { element -> element.name }
+        .sorted()
+        .map { name -> tasks.getByName(name) }
+}
+
+/**
+ * Calls a getter of the Kotlin Gradle plugin's setup task API, which this script cannot
+ * compile against because the plugin is not on the init script classpath.
+ */
+private fun Any.callGetter(name: String): Any? {
+    val method = generateSequence(javaClass) { type -> type.superclass }
+        .flatMap { type -> type.declaredMethods.asSequence() }
+        .firstOrNull { method -> method.name == name && method.parameterCount == 0 }
+        ?: throw NoSuchMethodException("${javaClass.name}.$name()")
+    method.isAccessible = true
+    return method.invoke(this)
+}
+
+private fun Any.providedValue(): Any? {
+    return when (this) {
+        is Provider<*> -> orNull
+        else -> this
+    }
+}
+
+private fun kotlinSetupToolDistribution(task: Task): KotlinSetupToolDistribution? {
+    val env = task.callGetter("getEnv")?.providedValue()
+        ?: throw IllegalStateException("${task.path} has no environment")
+    if (env.callGetter("getDownload") != true) {
+        return null
+    }
+
+    val ivyDependency = env.callGetter("getIvyDependency") as String
+    val downloadBaseUrl = env.callGetter("getDownloadBaseUrl") as String?
+    val repository = downloadBaseUrl?.let { url ->
+        KotlinSetupToolRepository(
+            url = url,
+            allowInsecureProtocol = env.callGetter("getAllowInsecureProtocol") == true,
+            artifactPattern = task.callGetter("getArtifactPattern") as String,
+            module = ModuleId(
+                group = task.callGetter("getArtifactModule") as String,
+                module = task.callGetter("getArtifactName") as String,
+            ),
+        )
+    }
+    return KotlinSetupToolDistribution(
+        taskPath = task.path,
+        ivyDependency = ivyDependency,
+        repository = repository,
+    )
+}
+
+private fun kotlinSetupToolRequests(
+    distribution: KotlinSetupToolDistribution,
+): List<KotlinSetupToolRequest> {
+    val coordinates = distribution.ivyDependency.substringBefore('@').split(':')
+    val rule = kotlinSetupToolRules.firstOrNull { rule ->
+        coordinates.size >= 3 &&
+            rule.module.group == coordinates[0] &&
+            rule.module.module == coordinates[1]
+    }
+    if (rule == null) {
+        logger.warn(
+            "Pinning only this host's ${distribution.ivyDependency} for " +
+                "${distribution.taskPath}: no rule lists its distributions for other hosts.",
+        )
+    }
+
+    val currentHostRequest = KotlinSetupToolRequest(
+        notation = distribution.ivyDependency,
+        repository = distribution.repository,
+        optional = false,
+    )
+    val otherHostRequests = rule?.artifacts.orEmpty().map { artifact ->
+        val classifierSegment = artifact.classifier?.let { ":$it" } ?: ""
+        KotlinSetupToolRequest(
+            notation = coordinates.take(3).joinToString(":") +
+                "$classifierSegment@${artifact.extension}",
+            repository = distribution.repository,
+            optional = true,
+        )
+    }
+    return listOf(currentHostRequest) + otherHostRequests
+        .filter { request -> request.notation != currentHostRequest.notation }
+}
+
+/**
+ * Adds the same temporary Ivy repository as the setup task, which removes it again after
+ * downloading. The setup task adds none when its download base URL is unset, because the
+ * build declares the repository itself.
+ */
+private fun <T> Project.withKotlinSetupToolRepository(
+    repository: KotlinSetupToolRepository?,
+    resolve: () -> T,
+): T {
+    val temporaryRepository = repository?.let {
+        repositories.ivy {
+            name = "Distributions at ${repository.url}"
+            url = URI(repository.url)
+            isAllowInsecureProtocol = repository.allowInsecureProtocol
+            patternLayout {
+                artifact(repository.artifactPattern)
+            }
+            metadataSources {
+                artifact()
+            }
+            content {
+                includeModule(repository.module.group, repository.module.module)
+            }
+        }
+    }
+
+    try {
+        return resolve()
+    } finally {
+        if (temporaryRepository != null) {
+            repositories.remove(temporaryRepository)
+        }
+    }
+}
+
+private fun resolveKotlinSetupToolRequest(
+    project: Project,
+    request: KotlinSetupToolRequest,
+): Int {
+    val dependency = project.dependencies.create(request.notation)
+    val configuration = project.configurations.detachedConfiguration(dependency).apply {
+        isTransitive = false
+    }
+
+    return try {
+        project.withKotlinSetupToolRepository(request.repository) {
+            configuration.resolvedFiles().size
+        }
+    } catch (exception: Exception) {
+        when {
+            exception.isDependencyVerificationFailure() -> {
+                throw exception
+            }
+            request.optional && exception.isMissingOptionalArtifactFailure() -> {
+                logger.info(
+                    "Skipping ${request.notation}: this version is not published for that host.",
+                )
+                0
+            }
+            else -> {
+                throw exception
+            }
+        }
+    }
+}
+
+private fun resolveKotlinSetupToolArtifacts(project: Project, stats: ResolveStats) {
+    val distributions = project.kotlinSetupTasks().mapNotNull { task ->
+        try {
+            kotlinSetupToolDistribution(task)
+        } catch (exception: ReflectiveOperationException) {
+            logger.warn(
+                "Skipping ${task.path}: this script does not recognize its Kotlin Gradle " +
+                    "plugin setup task API.",
+                exception,
+            )
+            null
+        }
+    }
+
+    distributions
+        .flatMap { distribution -> kotlinSetupToolRequests(distribution) }
+        .distinct()
+        .forEach { request ->
+            logger.info("Resolving ${project.path} Kotlin setup tool ${request.notation}")
+            stats.hostToolArtifactCount += resolveKotlinSetupToolRequest(project, request)
+        }
+}
+
 private fun resolveSettingsPluginMarkerArtifacts(
     project: Project,
     marker: ModuleCoordinate,
@@ -2431,8 +2734,111 @@ private fun resolveStandaloneConfigurationArtifacts(
 
     resolveDocumentationArtifactsForCommonPlatforms(project, configuration, DocsType.SOURCES)
     resolveDocumentationArtifactsForCommonPlatforms(project, configuration, DocsType.JAVADOC)
+    resolveKotlinWebRuntimeVariantArtifacts(project, configuration)
 
     return requests
+}
+
+private fun AttributeContainer.attributeValueName(name: String): String? {
+    val attribute = keySet().firstOrNull { attribute -> attribute.name == name } ?: return null
+    return when (val value = getAttribute(attribute)) {
+        null -> null
+        is Named -> value.name
+        else -> value.toString()
+    }
+}
+
+private fun Configuration.isKotlinWebRuntimeClasspath(): Boolean {
+    val platformType = attributes.attributeValueName(
+        ScriptConfig.KOTLIN_PLATFORM_TYPE_ATTRIBUTE_NAME,
+    )
+    if (platformType !in kotlinWebPlatformTypes) {
+        return false
+    }
+
+    val usage = attributes.attributeValueName(Usage.USAGE_ATTRIBUTE.name)
+    return usage == ScriptConfig.KOTLIN_RUNTIME_USAGE
+}
+
+private fun resolveKotlinWebRuntimeVariantArtifacts(
+    project: Project,
+    configuration: Configuration,
+) {
+    if (!configuration.isKotlinWebRuntimeClasspath()) {
+        return
+    }
+
+    kotlinWebRuntimeVariantRules.forEach { rule ->
+        resolveKotlinWebRuntimeVariantArtifacts(
+            project = project,
+            configuration = configuration,
+            rule = rule,
+        )
+    }
+}
+
+private fun resolveKotlinWebRuntimeVariantArtifacts(
+    project: Project,
+    configuration: Configuration,
+    rule: KotlinWebRuntimeVariantRule,
+) {
+    val configurationAttributes = configuration.attributes
+    val artifacts = configuration.incoming.artifactView {
+        /*
+         * Mirror the plugins' own views: they reselect variants with the runtime
+         * classpath's attributes and their own usage, and resolve leniently because most
+         * components publish no such variant. Dependency verification failures for
+         * artifacts that do resolve still fail.
+         */
+        lenient(true)
+        withVariantReselection()
+        componentFilter { componentId ->
+            componentId is ModuleComponentIdentifier &&
+                (rule.group == null || componentId.group == rule.group)
+        }
+        attributes {
+            /*
+             * Variant reselection ignores the configuration's attributes, so copy them
+             * as the plugins do, then apply the variant's own.
+             */
+            configurationAttributes.keySet().forEach { attribute ->
+                copyAttribute(attribute, configurationAttributes, this)
+            }
+            attribute(
+                Usage.USAGE_ATTRIBUTE,
+                project.objects.named(Usage::class.java, rule.usage),
+            )
+            if (rule.libraryElements != null) {
+                attribute(
+                    LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+                    project.objects.named(LibraryElements::class.java, rule.libraryElements),
+                )
+            }
+            if (rule.category != null) {
+                attribute(
+                    Category.CATEGORY_ATTRIBUTE,
+                    project.objects.named(Category::class.java, rule.category),
+                )
+            }
+            if (rule.bundling != null) {
+                attribute(
+                    Bundling.BUNDLING_ATTRIBUTE,
+                    project.objects.named(Bundling::class.java, rule.bundling),
+                )
+            }
+        }
+    }.artifacts
+
+    artifacts.failures.forEach { failure ->
+        if (failure.isDependencyVerificationFailure()) {
+            throw failure
+        }
+    }
+
+    logger.info(
+        "Resolved ${artifacts.artifacts.size} ${rule.description} artifact(s) from " +
+            "${project.path}:${configuration.name}",
+    )
 }
 
 private fun resolveConfigurationArtifacts(
@@ -2543,6 +2949,7 @@ private fun resolveProjectDependencyVerificationArtifacts(project: Project, stat
         scopedRequests = moduleRequests.values,
         stats = stats,
     )
+    resolveKotlinSetupToolArtifacts(project, stats)
     resolveDependencyMetadataArtifacts(
         scopedRequests = moduleRequests.values,
         stats = stats,

@@ -34,6 +34,10 @@ It makes Gradle proactively resolve every artifact class that has to be verified
 - known host build-tool artifacts requested by detached configurations, such as platform-specific
   `aapt2` jars, KSP embeddable processing artifacts and the coroutines runtime KSP pins for them,
   and AGP lint tool classpaths
+- Node.js, Yarn, and Binaryen distributions that Kotlin/JS and Kotlin/Wasm setup tasks download
+  for the current host, plus the same versions for the other supported developer hosts
+- Kotlin/JS and Kotlin/Wasm runtime variants selected through artifact views, such as the Skiko
+  runtime jar unpacked by Compose Multiplatform and `kotlin_resources.zip` multiplatform resources
 - the Gradle source distribution zip for the currently running Gradle version
 
 This avoids adding source, javadoc, host-tool, and dependency-metadata hashes only after
@@ -85,7 +89,8 @@ The update command:
 4. resolves normal artifacts, dependency metadata, Gradle documentation variants, Gradle
    module metadata documentation artifacts, settings plugin markers, nested build-logic
    artifacts, plain source/javadoc classifiers, Gradle embedded Groovy and Kotlin artifacts,
-   known detached host-tool artifacts, and the Gradle source distribution
+   known detached host-tool artifacts, Kotlin/JS and Kotlin/Wasm setup tool distributions and
+   runtime variants, and the Gradle source distribution
 
 The init script recognizes Gradle's normal prefix and camel-case task abbreviations for its own
 resolver and check tasks, so abbreviated invocations still apply the pre-settings clean rewrite,
@@ -99,6 +104,25 @@ Add a new rule only for developer-host build tools, not target/client platform l
 This keeps a Linux metadata update complete for macOS and Windows developers without pinning
 unrelated multiplatform target artifacts. AGP lint is included here because tasks such as
 annotation extraction create detached lint tool classpaths during task configuration.
+
+Kotlin/JS and Kotlin/Wasm setup tasks, such as `kotlinNodeJsSetup`, `kotlinWasmNodeJsSetup`,
+and `kotlinWasmBinaryenSetup`, download one host-specific distribution each from a temporary Ivy
+repository they add only while downloading. The script finds these tasks by their registered
+type, so projects without Kotlin/JS or Kotlin/Wasm targets are unaffected, and skips tasks whose
+`download` is disabled. It reads the version, coordinates, and repository from each task, adds
+the same temporary repository, and resolves the current host's distribution. The
+`kotlinSetupToolRules` list names the distributions of the same version for the other developer
+hosts; a version not published for one of those hosts is skipped. A setup tool without a rule,
+such as D8, Wasmtime, or SWC, is pinned for the current host only, and the update logs a warning.
+Binaryen is not pinned for Windows on Arm, because the Kotlin Gradle plugin requests a
+distribution that Binaryen does not publish.
+
+Compose Multiplatform and the Kotlin Gradle plugin also read Kotlin/JS and Kotlin/Wasm runtime
+classpaths through artifact views that reselect variants, which resolving the classpath itself
+never downloads. For each such classpath the script resolves the same views leniently: the
+`skiko-runtime` variant of `org.jetbrains.skiko` components and the published
+`kotlin_resources.zip` multiplatform resources variant of each dependency. Dependency
+verification failures still fail the update.
 
 The clean rewrite removes stale entries left behind by dependency upgrades. It only runs for
 `resolveDependencyVerificationArtifacts` when Gradle's native `--write-verification-metadata`
