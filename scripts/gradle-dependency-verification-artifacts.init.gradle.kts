@@ -20,7 +20,11 @@ import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ModuleComponentSelector
 import org.gradle.api.artifacts.dsl.RepositoryHandler
+import org.gradle.api.artifacts.query.ArtifactResolutionQuery
 import org.gradle.api.artifacts.repositories.ArtifactRepository
+import org.gradle.api.artifacts.result.ArtifactResult
+import org.gradle.api.artifacts.result.ResolvedArtifactResult
+import org.gradle.api.artifacts.result.UnresolvedArtifactResult
 import org.gradle.api.artifacts.verification.DependencyVerificationMode
 import org.gradle.api.attributes.Attribute
 import org.gradle.api.attributes.AttributeContainer
@@ -46,6 +50,9 @@ import org.gradle.api.provider.Provider
 import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.jvm.JvmLibrary
+import org.gradle.language.base.artifact.SourcesArtifact
+import org.gradle.language.java.artifact.JavadocArtifact
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import org.xml.sax.InputSource
@@ -546,6 +553,8 @@ private class ResolveStats {
     var dependencyMetadataArtifactCount: Int = 0
     var sourceClassifierArtifactCount: Int = 0
     var javadocClassifierArtifactCount: Int = 0
+    var querySourcesArtifactCount: Int = 0
+    var queryJavadocArtifactCount: Int = 0
     var metadataDocumentationArtifactCount: Int = 0
     var gradleEmbeddedLibraryArtifactCount: Int = 0
     var hostToolArtifactCount: Int = 0
@@ -562,6 +571,8 @@ private class ResolveStats {
         dependencyMetadataArtifactCount += other.dependencyMetadataArtifactCount
         sourceClassifierArtifactCount += other.sourceClassifierArtifactCount
         javadocClassifierArtifactCount += other.javadocClassifierArtifactCount
+        querySourcesArtifactCount += other.querySourcesArtifactCount
+        queryJavadocArtifactCount += other.queryJavadocArtifactCount
         metadataDocumentationArtifactCount += other.metadataDocumentationArtifactCount
         gradleEmbeddedLibraryArtifactCount += other.gradleEmbeddedLibraryArtifactCount
         hostToolArtifactCount += other.hostToolArtifactCount
@@ -1013,6 +1024,7 @@ private data class KotlinWebRuntimeVariantRule(
     val libraryElements: String? = null,
     val category: String? = null,
     val bundling: String? = null,
+    val docsType: String? = null,
     val group: String? = null,
 )
 
@@ -1041,6 +1053,19 @@ private val kotlinWebRuntimeVariantRules = listOf(
         libraryElements = "kotlin-multiplatformresourcesjs",
         category = Category.LIBRARY,
         bundling = Bundling.EXTERNAL,
+    ),
+    /*
+     * The Kotlin multiplatform IDE import downloads JS and Wasm sources from the sources
+     * variant of each dependency. Some modules give that variant's file a different name
+     * than the sources classifier file, such as library-wasm-js-1.13.0-sources.jar in
+     * components-resources-wasmJs, and verification metadata records it by that name.
+     */
+    KotlinWebRuntimeVariantRule(
+        description = "Kotlin/JS and Kotlin/Wasm sources",
+        usage = ScriptConfig.KOTLIN_RUNTIME_USAGE,
+        category = Category.DOCUMENTATION,
+        bundling = Bundling.EXTERNAL,
+        docsType = DocsType.SOURCES,
     ),
 )
 
@@ -2342,7 +2367,78 @@ private fun resolveClassifierDocumentationArtifacts(
                     classifier = "javadoc",
                 )
             }
+
+        resolveQueryDocumentationArtifacts(
+            scopedRequest = scopedRequest,
+            stats = stats,
+        )
     }
+}
+
+private fun Project.createArtifactResolutionQuery(owner: ConfigurationOwner): ArtifactResolutionQuery {
+    return when (owner) {
+        ConfigurationOwner.BUILDSCRIPT -> buildscript.dependencies.createArtifactResolutionQuery()
+        ConfigurationOwner.PROJECT -> dependencies.createArtifactResolutionQuery()
+    }
+}
+
+private fun resolveQueryDocumentationArtifacts(
+    scopedRequest: ScopedModuleRequests,
+    stats: ResolveStats,
+) {
+    if (scopedRequest.requests.isEmpty()) {
+        return
+    }
+
+    /*
+     * IDE imports, including the Kotlin multiplatform import in Android Studio,
+     * download sources and javadocs with an artifact resolution query. The query
+     * fetches the Maven classifier files directly instead of selecting a variant,
+     * so it also reaches Kotlin/JS, Kotlin/Wasm and native-only modules that the
+     * JVM classifier configurations above cannot select.
+     */
+    logger.info(
+        "Resolving ${scopedRequest.displayPrefix()} sources and javadoc artifacts " +
+            "for ${scopedRequest.requests.size} module(s) with an artifact resolution query",
+    )
+    val query = scopedRequest.project.createArtifactResolutionQuery(scopedRequest.owner)
+    scopedRequest.requests.keys
+        .sortedWith(
+            compareBy<ModuleCoordinate> { it.group }
+                .thenBy { it.module }
+                .thenBy { it.version },
+        )
+        .forEach { module ->
+            query.forModule(module.group, module.module, module.version)
+        }
+
+    val result = query
+        .withArtifacts(
+            JvmLibrary::class.java,
+            SourcesArtifact::class.java,
+            JavadocArtifact::class.java,
+        )
+        .execute()
+
+    result.resolvedComponents.forEach { component ->
+        stats.querySourcesArtifactCount += component
+            .getArtifacts(SourcesArtifact::class.java)
+            .resolvedQueryArtifactCount()
+        stats.queryJavadocArtifactCount += component
+            .getArtifacts(JavadocArtifact::class.java)
+            .resolvedQueryArtifactCount()
+    }
+}
+
+private fun Set<ArtifactResult>.resolvedQueryArtifactCount(): Int {
+    forEach { artifact ->
+        if (artifact is UnresolvedArtifactResult && artifact.failure.isDependencyVerificationFailure()) {
+            throw artifact.failure
+        }
+    }
+
+    return filterIsInstance<ResolvedArtifactResult>()
+        .count { artifact -> artifact.file.isFile }
 }
 
 private fun resolveHostToolArtifact(
@@ -2824,6 +2920,12 @@ private fun resolveKotlinWebRuntimeVariantArtifacts(
                 attribute(
                     Bundling.BUNDLING_ATTRIBUTE,
                     project.objects.named(Bundling::class.java, rule.bundling),
+                )
+            }
+            if (rule.docsType != null) {
+                attribute(
+                    DocsType.DOCS_TYPE_ATTRIBUTE,
+                    project.objects.named(DocsType::class.java, rule.docsType),
                 )
             }
         }
@@ -3337,6 +3439,8 @@ private fun Project.registerDependencyVerificationResolverTask(
                     "dependency metadata artifact(s), " +
                     "${stats.sourceClassifierArtifactCount} source classifier artifact(s), " +
                     "${stats.javadocClassifierArtifactCount} javadoc classifier artifact(s), " +
+                    "${stats.querySourcesArtifactCount} source and " +
+                    "${stats.queryJavadocArtifactCount} javadoc artifact resolution query artifact(s), " +
                     "${stats.metadataDocumentationArtifactCount} " +
                     "metadata documentation artifact(s), " +
                     "${stats.gradleEmbeddedLibraryArtifactCount} " +
